@@ -27,6 +27,7 @@
 //! ```text
 //! cargo run -p kwavers --release --example sss_mni_rayleigh -- --out target/sss_mni_rayleigh
 //! cargo run -p kwavers --release --example sss_mni_rayleigh -- --out target/sss_mni_rayleigh --only vim
+//! cargo run -p kwavers --release --example sss_mni_rayleigh -- --sweep
 //! ```
 //!
 //! `--only` takes `vim`, `cm`, `vcvs`, `sgc`, `nac`, `vep`, `acc`, or `all`.
@@ -185,7 +186,10 @@ const APERTURE_AP_MM: f64 = 25.0;
 const APERTURE_LR_MM: f64 = 5.0;
 
 fn main() -> Result<()> {
-    let (out_dir, only) = parse_args();
+    let (out_dir, only, sweep) = parse_args();
+    if sweep {
+        return sweep_layouts();
+    }
     fs::create_dir_all(&out_dir)?;
     println!(
         "frequency 2 MHz. A 5×25 mm aperture at this carrier does not put the \
@@ -214,7 +218,7 @@ fn main() -> Result<()> {
     );
     println!("pitch is grating-lobe-free to {steer_limit_deg:.1}°, which covers every target");
 
-    let spec = propagation_spec()?;
+    let spec = propagation_spec(QUADRATURE_ORDER)?;
     for focus in selected(only.as_deref())? {
         let steer = steer_from_inferior_deg(ARRAY_CENTER_MM, focus.mni_mm);
         println!(
@@ -274,18 +278,20 @@ fn steer_limit_deg() -> f64 {
     largest + 1.0
 }
 
-fn parse_args() -> (PathBuf, Option<String>) {
+fn parse_args() -> (PathBuf, Option<String>, bool) {
     let mut out = PathBuf::from("target/sss_mni_rayleigh");
     let mut only = None;
+    let mut sweep = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--out" => out = PathBuf::from(args.next().unwrap_or_default()),
             "--only" => only = args.next(),
+            "--sweep" => sweep = true,
             _ => {}
         }
     }
-    (out, only)
+    (out, only, sweep)
 }
 
 fn selected(only: Option<&str>) -> Result<Vec<&'static Focus>> {
@@ -342,17 +348,144 @@ fn outline_mm(centres_m: &[f64], element_m: f64) -> f64 {
     (last - first + element_m) * 1.0e3
 }
 
-fn propagation_spec() -> Result<RayleighIntegralSpec> {
+fn propagation_spec(order: usize) -> Result<RayleighIntegralSpec> {
     let wavenumber = std::f64::consts::TAU * FREQUENCY_HZ / SOUND_SPEED_M_S;
     let db_per_m = ALPHA_DB_CM_MHZ * 100.0 * (FREQUENCY_HZ / 1.0e6);
     let attenuation_np_m = db_per_m / NP_TO_DB;
-    RayleighIntegralSpec::new(
-        wavenumber,
-        attenuation_np_m,
-        QUADRATURE_ORDER,
-        QUADRATURE_ORDER,
-    )
-    .map_err(|error| anyhow!("{error:?}"))
+    RayleighIntegralSpec::new(wavenumber, attenuation_np_m, order, order)
+        .map_err(|error| anyhow!("{error:?}"))
+}
+
+/// Fill `span_m` with exactly `count` elements. Pitch is the centre spacing,
+/// not the grating-lobe limit, so coarse layouts are actually coarse.
+fn counted_layout(span_m: f64, count: usize) -> AxisLayout {
+    let pitch = span_m / (f64::from_count(count) - KERF_FRACTION);
+    let element = (1.0 - KERF_FRACTION) * pitch;
+    let used = f64::from_count(count - 1) * pitch;
+    let origin = -0.5 * used;
+    AxisLayout {
+        centres_m: (0..count)
+            .map(|index| origin + f64::from_count(index) * pitch)
+            .collect(),
+        pitch_m: pitch,
+        element_m: element,
+    }
+}
+
+/// Gauss nodes per edge: about eight per wavelength across the element.
+fn quadrature_order(element_m: f64) -> usize {
+    let per_wavelength = 8.0 * element_m / (SOUND_SPEED_M_S / FREQUENCY_HZ);
+    usize::from_truncated(per_wavelength.ceil()).clamp(QUADRATURE_ORDER, 48)
+}
+
+/// Ray-only check of coarser matrices inside the 5×25 and 5×30 mm footprints.
+fn sweep_layouts() -> Result<()> {
+    println!(
+        "sweep at {FREQUENCY_HZ:.0} Hz, pose ({:.1}, {:.1}, {:.1}) mm. \
+         A win is a ray maximum at the focus and |p| focus > |p| 10 mm back.",
+        ARRAY_CENTER_MM[0], ARRAY_CENTER_MM[1], ARRAY_CENTER_MM[2]
+    );
+    let designs = [
+        (2_usize, 8_usize, 25.0_f64),
+        (2, 8, 30.0),
+        (3, 12, 25.0),
+        (3, 12, 30.0),
+        (5, 15, 25.0),
+        (5, 15, 30.0),
+        (11, 55, 25.0),
+    ];
+    let targets = ["vim", "acc"];
+    println!(
+        "{:<14} {:>8} {:>8} {:>10} {:>10} {:>8} {:>8} {:>8}",
+        "layout", "element", "grating", "focus_Pa", "back_Pa", "ratio", "peak_mm", "focus_mm"
+    );
+    for (n_lr, n_ap, ap_mm) in designs {
+        let lr = counted_layout(APERTURE_LR_MM * 1.0e-3, n_lr);
+        let ap = counted_layout(ap_mm * 1.0e-3, n_ap);
+        let order = quadrature_order(lr.element_m.max(ap.element_m));
+        let spec = propagation_spec(order)?;
+        let grating = grating_free_deg(lr.pitch_m.max(ap.pitch_m));
+        for key in targets {
+            let focus = FOCI.iter().find(|item| item.key == key).unwrap();
+            let metrics = ray_metrics(focus, &lr, &ap, &spec)?;
+            let ratio = metrics.focus_pa / metrics.back_pa.max(1.0);
+            let at_focus = (metrics.peak_mm - metrics.focus_distance_mm).abs() < 5.0
+                && metrics.focus_pa > metrics.back_pa;
+            println!(
+                "{n_lr}x{n_ap}@{ap_mm:.0}mm {key:<4} {el:8.2} {grating:>8} {fp:10.0} {bp:10.0} {ratio:8.2} {pm:8.1} {fd:8.1} {mark}",
+                el = ap.element_m.max(lr.element_m) * 1.0e3,
+                grating = grating,
+                fp = metrics.focus_pa,
+                bp = metrics.back_pa,
+                pm = metrics.peak_mm,
+                fd = metrics.focus_distance_mm,
+                mark = if at_focus { "WIN" } else { "" }
+            );
+        }
+    }
+    Ok(())
+}
+
+struct RayMetrics {
+    focus_pa: f32,
+    back_pa: f32,
+    peak_mm: f64,
+    focus_distance_mm: f64,
+}
+
+fn ray_metrics(
+    focus: &Focus,
+    lr: &AxisLayout,
+    ap: &AxisLayout,
+    spec: &RayleighIntegralSpec,
+) -> Result<RayMetrics> {
+    let elements = apertures(lr, ap, mm_to_m(focus.mni_mm))?;
+    let toward = unit(sub(focus.mni_mm, ARRAY_CENTER_MM));
+    let focus_distance_mm = distance_mm(ARRAY_CENTER_MM, focus.mni_mm);
+    let mut stations = Vec::new();
+    let mut s = STANDOFF_MM;
+    while s <= focus_distance_mm + PAST_FOCUS_MM {
+        stations.push(s);
+        s += SPACING_MM;
+    }
+    let back_s = focus_distance_mm - 10.0;
+    stations.push(focus_distance_mm);
+    stations.push(back_s);
+    let points: Vec<[f64; 3]> = stations
+        .iter()
+        .map(|station| mm_to_m(add_mm(ARRAY_CENTER_MM, scale(toward, *station))))
+        .collect();
+    let amplitudes = rayleigh_parallel(&points, &elements, spec)?;
+    let mut peak_pa = 0.0_f32;
+    let mut peak_mm = stations[0];
+    for (station, amplitude) in stations.iter().zip(&amplitudes) {
+        if *amplitude > peak_pa {
+            peak_pa = *amplitude;
+            peak_mm = *station;
+        }
+    }
+    let focus_pa = amplitudes[amplitudes.len() - 2];
+    let back_pa = amplitudes[amplitudes.len() - 1];
+    Ok(RayMetrics {
+        focus_pa,
+        back_pa,
+        peak_mm,
+        focus_distance_mm,
+    })
+}
+
+/// Largest steer, in degrees, with the first grating lobe still out of real space.
+/// `broadside` means a lobe exists even when the beam is not steered.
+fn grating_free_deg(pitch_m: f64) -> String {
+    let wavelength = SOUND_SPEED_M_S / FREQUENCY_HZ;
+    let sine = wavelength / pitch_m - 1.0;
+    if sine >= 1.0 {
+        "90".to_owned()
+    } else if sine <= 0.0 {
+        "broadside".to_owned()
+    } else {
+        format!("{:.0}", sine.asin().to_degrees())
+    }
 }
 
 fn apertures(lr: &AxisLayout, ap: &AxisLayout, focus_m: [f64; 3]) -> Result<Vec<PlanarAperture>> {
