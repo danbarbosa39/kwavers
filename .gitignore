@@ -60,6 +60,15 @@ api-ms-*.lib
 # data/<dataset>/README.md inside each sample directory documents the source.
 data/kits19_sample/case_*.nii.gz
 data/cfb_gbm_sample/*.nii.gz
+# Template-grid pressure volumes from examples/sss_mni_rayleigh.rs.
+# Each file is a 394×466×378 float32 field (~278 MB uncompressed).
+pressure_vim.nii.gz
+pressure_cm.nii.gz
+pressure_vcvs.nii.gz
+pressure_sgc.nii.gz
+pressure_nac.nii.gz
+pressure_vep.nii.gz
+pressure_acc.nii.gz
 # Core dumps (be specific to avoid excluding src files)
 /core
 /core.*
