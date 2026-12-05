@@ -28,9 +28,17 @@
 //! cargo run -p kwavers --release --example sss_mni_rayleigh -- --out target/sss_mni_rayleigh
 //! cargo run -p kwavers --release --example sss_mni_rayleigh -- --out target/sss_mni_rayleigh --only vim
 //! cargo run -p kwavers --release --example sss_mni_rayleigh -- --sweep
+//! cargo run -p kwavers --release --example sss_mni_rayleigh -- --lcmv
 //! ```
 //!
 //! `--only` takes `vim`, `cm`, `vcvs`, `sgc`, `nac`, `vep`, `acc`, or `all`.
+//!
+//! `--lcmv` rebuilds the 3-axis LCMV operator with `rayleigh_pressure`. The
+//! published solve penalizes only the focal plane outside a 3 mm guard; the
+//! axial trace was displayed after normalizing to its own maximum, and the
+//! k-Wave focus search blanked the first 12 mm. The same weights with the
+//! axial ridge added to the penalty are reported beside it. Neither puts the
+//! global maximum on a target 70–100 mm away.
 
 #![expect(
     clippy::print_stdout,
@@ -186,9 +194,12 @@ const APERTURE_AP_MM: f64 = 25.0;
 const APERTURE_LR_MM: f64 = 5.0;
 
 fn main() -> Result<()> {
-    let (out_dir, only, sweep) = parse_args();
+    let (out_dir, only, sweep, lcmv) = parse_args();
     if sweep {
         return sweep_layouts();
+    }
+    if lcmv {
+        return lcmv_study();
     }
     fs::create_dir_all(&out_dir)?;
     println!(
@@ -278,20 +289,22 @@ fn steer_limit_deg() -> f64 {
     largest + 1.0
 }
 
-fn parse_args() -> (PathBuf, Option<String>, bool) {
+fn parse_args() -> (PathBuf, Option<String>, bool, bool) {
     let mut out = PathBuf::from("target/sss_mni_rayleigh");
     let mut only = None;
     let mut sweep = false;
+    let mut lcmv = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--out" => out = PathBuf::from(args.next().unwrap_or_default()),
             "--only" => only = args.next(),
             "--sweep" => sweep = true,
+            "--lcmv" => lcmv = true,
             _ => {}
         }
     }
-    (out, only, sweep)
+    (out, only, sweep, lcmv)
 }
 
 fn selected(only: Option<&str>) -> Result<Vec<&'static Focus>> {
@@ -808,6 +821,557 @@ fn ray_peak(volume: &[f32], focus_mm: [f64; 3]) -> (f32, f64) {
 fn distance_mm(a: [f64; 3], b: [f64; 3]) -> f64 {
     let d = sub(a, b);
     dot(d, d).sqrt()
+}
+
+/// Diagonal load on the LCMV Gram matrix, as a fraction of its mean eigenvalue.
+/// Same `5e-3` factor as the 3-axis solve.
+const LCMV_LOAD: f64 = 5.0e-3;
+/// Focal-plane samples outside this radius are the published sidelobe penalty.
+const LCMV_GUARD_MM: f64 = 3.0;
+
+/// Rebuild the 3-axis operator with [`rayleigh_pressure`] and compare two penalties.
+///
+/// `focal` is the published solve: one focus constraint, penalty on the focal
+/// plane outside [`LCMV_GUARD_MM`]. `axial` adds the ray from the standoff to
+/// 8 mm short of the focus, which is the ridge that solve was supposed to hold
+/// down and did not include.
+fn lcmv_study() -> Result<()> {
+    println!(
+        "LCMV at {FREQUENCY_HZ:.0} Hz, pose ({:.1}, {:.1}, {:.1}) mm, footprint {APERTURE_LR_MM:.0}×{APERTURE_AP_MM:.0} mm.",
+        ARRAY_CENTER_MM[0], ARRAY_CENTER_MM[1], ARRAY_CENTER_MM[2]
+    );
+    println!(
+        "Operator is rayleigh_pressure, one column per element at 1 Pa. Drives are then scaled so the hottest element is {SURFACE_PRESSURE_PA:.0} Pa."
+    );
+    let steer_limit = steer_limit_deg();
+    let lr = axis_layout(APERTURE_LR_MM * 1.0e-3, steer_limit);
+    let ap = axis_layout(APERTURE_AP_MM * 1.0e-3, steer_limit);
+    let spec = propagation_spec(QUADRATURE_ORDER)?;
+    println!(
+        "{:<10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "drive", "focus", "back", "ratio", "peak_mm", "pk/foc", "near3mm", "fwhm_a", "fwhm_b"
+    );
+    for focus in FOCI {
+        let started = Instant::now();
+        let grid = lcmv_grid(focus.mni_mm);
+        let columns = element_columns(&grid.points_m, &lr, &ap, &spec)?;
+        let das = geometric_weights(&lr, &ap, mm_to_m(focus.mni_mm));
+        let focal = lcmv_weights(&columns, grid.focus_index, &grid.penalty_focal)?;
+        let mut both = grid.penalty_focal.clone();
+        both.extend_from_slice(&grid.penalty_axial);
+        let axial = lcmv_weights(&columns, grid.focus_index, &both)?;
+        let mut sheet = both.clone();
+        sheet.extend(grid.near_index..grid.near_index + grid.near_count);
+        let sheet_weights = lcmv_weights(&columns, grid.focus_index, &sheet)?;
+        let peak = volume_peak(focus.mni_mm, &lr, &ap, &spec, &scale_drive(&sheet_weights))?;
+        println!(
+            "  {key} sheet volume max {pa:.0} Pa at ({x:.1}, {y:.1}, {z:.1}) mm, {along:.1} mm along the ray, {off:.1} mm off it",
+            key = focus.key,
+            pa = peak.pressure_pa,
+            x = peak.mni_mm[0],
+            y = peak.mni_mm[1],
+            z = peak.mni_mm[2],
+            along = peak.along_mm,
+            off = peak.off_mm,
+        );
+        for (label, weights) in [
+            ("das", das),
+            ("focal", focal),
+            ("axial", axial),
+            ("sheet", sheet_weights),
+        ] {
+            let field = apply_weights(&columns, &scale_drive(&weights));
+            let (focus_pa, back_pa, peak_pa, peak_mm) = ray_summary(&grid, &field);
+            let width_a = half_width_mm(
+                &grid.lateral_mm,
+                &field[grid.lat_a..grid.lat_a + grid.lateral_mm.len()],
+            );
+            let width_b = half_width_mm(
+                &grid.lateral_mm,
+                &field[grid.lat_b..grid.lat_b + grid.lateral_mm.len()],
+            );
+            let near_pa = field[grid.near_index..grid.near_index + grid.near_count]
+                .iter()
+                .copied()
+                .fold(0.0, f64::max);
+            println!(
+                "{key:<4} {label:<6} {focus_pa:8.0} {back_pa:8.0} {ratio:8.2} {peak_mm:8.1} {over:8.1} {near_pa:8.0} {width_a:>8} {width_b:>8}",
+                key = focus.key,
+                ratio = focus_pa / back_pa.max(1.0),
+                over = peak_pa / focus_pa.max(1.0),
+            );
+        }
+        if focus.key == "vim" || focus.key == "acc" {
+            let field = apply_weights(
+                &columns,
+                &scale_drive(&geometric_weights(&lr, &ap, mm_to_m(focus.mni_mm))),
+            );
+            print_profile(focus.key, &grid, &field);
+        }
+        println!(
+            "  {key} operator {n} elements × {p} points in {secs:.1}s",
+            key = focus.key,
+            n = columns.len(),
+            p = grid.points_m.len(),
+            secs = started.elapsed().as_secs_f64()
+        );
+    }
+    println!(
+        "fwhm_a is the half-maximum width along the aperture long axis. fwhm_b is the other cut through the focus."
+    );
+    Ok(())
+}
+
+struct LcmvGrid {
+    points_m: Vec<[f64; 3]>,
+    focus_index: usize,
+    focus_distance_mm: f64,
+    ray_stations_mm: Vec<f64>,
+    ray_index: usize,
+    lat_a: usize,
+    lat_b: usize,
+    lateral_mm: Vec<f64>,
+    penalty_focal: Vec<usize>,
+    penalty_axial: Vec<usize>,
+    near_index: usize,
+    near_count: usize,
+}
+
+fn lcmv_grid(focus_mm: [f64; 3]) -> LcmvGrid {
+    let toward = unit(sub(focus_mm, ARRAY_CENTER_MM));
+    let distance = distance_mm(ARRAY_CENTER_MM, focus_mm);
+    let seed = if toward[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let axis_a = unit(cross(toward, seed));
+    let axis_b = cross(toward, axis_a);
+    let mut points_m = vec![mm_to_m(focus_mm)];
+    let mut ray_stations_mm = Vec::new();
+    let mut penalty_axial = Vec::new();
+    let mut station = STANDOFF_MM;
+    while station <= distance + PAST_FOCUS_MM {
+        ray_stations_mm.push(station);
+        if (STANDOFF_MM..=distance - 8.0).contains(&station) {
+            penalty_axial.push(points_m.len());
+        }
+        points_m.push(mm_to_m(add_mm(ARRAY_CENTER_MM, scale(toward, station))));
+        station += SPACING_MM;
+    }
+    let ray_index = 1;
+    let mut lateral_mm = Vec::new();
+    let mut offset = -20.0;
+    while offset <= 20.0 {
+        lateral_mm.push(offset);
+        offset += SPACING_MM;
+    }
+    let lat_a = points_m.len();
+    for &offset in &lateral_mm {
+        points_m.push(mm_to_m(add_mm(focus_mm, scale(axis_a, offset))));
+    }
+    let lat_b = points_m.len();
+    for &offset in &lateral_mm {
+        points_m.push(mm_to_m(add_mm(focus_mm, scale(axis_b, offset))));
+    }
+    let mut penalty_focal = Vec::new();
+    let mut u = -12.0_f64;
+    while u <= 12.0 {
+        let mut v = -12.0_f64;
+        while v <= 12.0 {
+            if u.hypot(v) > LCMV_GUARD_MM {
+                penalty_focal.push(points_m.len());
+                points_m.push(mm_to_m(add_mm(
+                    focus_mm,
+                    add_mm(scale(axis_a, u), scale(axis_b, v)),
+                )));
+            }
+            v += 2.0;
+        }
+        u += 2.0;
+    }
+    // Sheet 3 mm in front of the baffle, covering the footprint. A ray null
+    // can hide a ridge beside the axis; this sheet is that ridge.
+    let near_index = points_m.len();
+    let mut near_count = 0_usize;
+    let mut x = -6.0_f64;
+    while x <= 6.0 {
+        let mut y = -20.0_f64;
+        while y <= 20.0 {
+            points_m.push(mm_to_m([
+                ARRAY_CENTER_MM[0] + x,
+                ARRAY_CENTER_MM[1] + y,
+                ARRAY_CENTER_MM[2] - STANDOFF_MM,
+            ]));
+            near_count += 1;
+            y += 1.0;
+        }
+        x += 1.0;
+    }
+    LcmvGrid {
+        points_m,
+        focus_index: 0,
+        focus_distance_mm: distance,
+        ray_stations_mm,
+        ray_index,
+        lat_a,
+        lat_b,
+        lateral_mm,
+        penalty_focal,
+        penalty_axial,
+        near_index,
+        near_count,
+    }
+}
+
+fn element_columns(
+    points: &[[f64; 3]],
+    lr: &AxisLayout,
+    ap: &AxisLayout,
+    spec: &RayleighIntegralSpec,
+) -> Result<Vec<Vec<Complex64>>> {
+    let count = lr.centres_m.len() * ap.centres_m.len();
+    let mut columns = vec![Vec::new(); count];
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(count);
+    let chunk = count.div_ceil(workers);
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::new();
+        for (worker, slice) in columns.chunks_mut(chunk).enumerate() {
+            let start = worker * chunk;
+            let spec = spec.clone();
+            handles.push(scope.spawn(move || -> Result<()> {
+                for (offset, column) in slice.iter_mut().enumerate() {
+                    let aperture = unit_element(lr, ap, start + offset)?;
+                    *column = rayleigh_pressure(points, &[aperture], &spec)
+                        .map_err(|error| anyhow!("{error:?}"))?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| anyhow!("Rayleigh worker panicked"))??;
+        }
+        Ok(())
+    })?;
+    Ok(columns)
+}
+
+fn unit_element(lr: &AxisLayout, ap: &AxisLayout, index: usize) -> Result<PlanarAperture> {
+    let n_ap = ap.centres_m.len();
+    let centre = mm_to_m(ARRAY_CENTER_MM);
+    PlanarAperture::oriented(
+        [
+            centre[0] + lr.centres_m[index / n_ap],
+            centre[1] + ap.centres_m[index % n_ap],
+            centre[2],
+        ],
+        [0.0, 0.0, -1.0],
+        [0.0, 1.0, 0.0],
+        PlanarApertureShape::Rectangle {
+            width_m: ap.element_m,
+            height_m: lr.element_m,
+        },
+        Complex64::new(1.0, 0.0),
+    )
+    .map_err(|error| anyhow!("{error:?}"))
+}
+
+fn geometric_weights(lr: &AxisLayout, ap: &AxisLayout, focus_m: [f64; 3]) -> Vec<Complex64> {
+    let centre = mm_to_m(ARRAY_CENTER_MM);
+    let wavenumber = std::f64::consts::TAU * FREQUENCY_HZ / SOUND_SPEED_M_S;
+    let mut distances = Vec::new();
+    for &x in &lr.centres_m {
+        for &y in &ap.centres_m {
+            distances.push(distance([centre[0] + x, centre[1] + y, centre[2]], focus_m));
+        }
+    }
+    let farthest = distances.iter().copied().fold(0.0, f64::max);
+    distances
+        .into_iter()
+        .map(|range| Complex64::from_polar(1.0, wavenumber * (farthest - range)))
+        .collect()
+}
+
+/// Minimum-variance weights with `columns[e][focus] · w = 1`.
+///
+/// `R` is the Gram matrix of the penalty rows, loaded by [`LCMV_LOAD`]. The
+/// constraint column is the conjugate of the focus row, so the physical
+/// pressure at the focus — not its matched-filter inner product — equals 1
+/// before [`scale_drive`].
+fn lcmv_weights(
+    columns: &[Vec<Complex64>],
+    focus: usize,
+    penalty: &[usize],
+) -> Result<Vec<Complex64>> {
+    let n = columns.len();
+    let mut gram = vec![Complex64::new(0.0, 0.0); n * n];
+    for &point in penalty {
+        for row in 0..n {
+            let sample = columns[row][point];
+            for col in 0..=row {
+                gram[row * n + col] += sample.conj() * columns[col][point];
+            }
+        }
+    }
+    let scale = 1.0 / f64::from_count(penalty.len().max(1));
+    let mut trace = 0.0;
+    for index in 0..n {
+        gram[index * n + index] *= Complex64::new(scale, 0.0);
+        trace += gram[index * n + index].re;
+        for col in 0..index {
+            gram[index * n + col] *= Complex64::new(scale, 0.0);
+            gram[col * n + index] = gram[index * n + col].conj();
+        }
+    }
+    let load = LCMV_LOAD * trace / f64::from_count(n);
+    for index in 0..n {
+        gram[index * n + index] += Complex64::new(load, 0.0);
+    }
+    let mut steering = vec![Complex64::new(0.0, 0.0); n];
+    for (element, column) in columns.iter().enumerate() {
+        steering[element] = column[focus].conj();
+    }
+    let solved = solve_hermitian(&gram, &steering, n)?;
+    let mut gain = Complex64::new(0.0, 0.0);
+    for (element, &weight) in solved.iter().enumerate() {
+        gain += columns[element][focus] * weight;
+    }
+    if gain.norm() < 1.0e-30 {
+        bail!("LCMV focus constraint has no transfer");
+    }
+    Ok(solved.into_iter().map(|weight| weight / gain).collect())
+}
+
+fn scale_drive(weights: &[Complex64]) -> Vec<Complex64> {
+    let peak = weights
+        .iter()
+        .map(|weight| weight.norm())
+        .fold(0.0, f64::max);
+    let scale = SURFACE_PRESSURE_PA / peak.max(1.0e-30);
+    weights
+        .iter()
+        .map(|weight| Complex64::new(weight.re * scale, weight.im * scale))
+        .collect()
+}
+
+fn apply_weights(columns: &[Vec<Complex64>], weights: &[Complex64]) -> Vec<f64> {
+    let n_points = columns.first().map(Vec::len).unwrap_or(0);
+    let mut total = vec![Complex64::new(0.0, 0.0); n_points];
+    for (column, &weight) in columns.iter().zip(weights) {
+        for (sum, &response) in total.iter_mut().zip(column) {
+            *sum += response * weight;
+        }
+    }
+    total.into_iter().map(|value| value.norm()).collect()
+}
+
+fn ray_summary(grid: &LcmvGrid, field: &[f64]) -> (f64, f64, f64, f64) {
+    let focus_pa = field[grid.focus_index];
+    let mut peak_pa = 0.0;
+    let mut peak_mm = grid.ray_stations_mm[0];
+    let mut back_pa = focus_pa;
+    let mut back_gap = f64::MAX;
+    let focus_mm = grid.focus_distance_mm;
+    for (offset, &station) in grid.ray_stations_mm.iter().enumerate() {
+        let value = field[grid.ray_index + offset];
+        if value > peak_pa {
+            peak_pa = value;
+            peak_mm = station;
+        }
+        let gap = (station - (focus_mm - 10.0)).abs();
+        if gap < back_gap {
+            back_gap = gap;
+            back_pa = value;
+        }
+    }
+    (focus_pa, back_pa, peak_pa, peak_mm)
+}
+
+fn print_profile(key: &str, grid: &LcmvGrid, field: &[f64]) {
+    println!("  {key} geometric-delay |p| along the ray, kPa");
+    for (offset, &station) in grid.ray_stations_mm.iter().enumerate() {
+        if (station - station.round()).abs() > 0.2 || station.round() as i64 % 5 != 0 {
+            continue;
+        }
+        println!(
+            "  {station:6.0} mm  {kpa:7.2}",
+            kpa = field[grid.ray_index + offset] / 1.0e3
+        );
+    }
+}
+
+fn half_width_mm(offsets_mm: &[f64], samples: &[f64]) -> String {
+    let peak = samples.iter().copied().fold(0.0, f64::max);
+    if peak <= 0.0 {
+        return "none".to_owned();
+    }
+    let half = 0.5 * peak;
+    let mut first = None;
+    let mut last = 0.0;
+    for (&offset, &value) in offsets_mm.iter().zip(samples) {
+        if value >= half {
+            first.get_or_insert(offset);
+            last = offset;
+        }
+    }
+    let Some(start) = first else {
+        return "none".to_owned();
+    };
+    if samples.first().copied().unwrap_or(0.0) >= half
+        || samples.last().copied().unwrap_or(0.0) >= half
+    {
+        format!(">{:.0}", last - start)
+    } else {
+        format!("{:.1}", last - start)
+    }
+}
+
+/// Cholesky solve of a Hermitian positive-definite system stored row-major.
+fn solve_hermitian(matrix: &[Complex64], rhs: &[Complex64], n: usize) -> Result<Vec<Complex64>> {
+    let mut factor = matrix.to_vec();
+    for col in 0..n {
+        let mut diagonal = factor[col * n + col];
+        for k in 0..col {
+            diagonal -= factor[col * n + k] * factor[col * n + k].conj();
+        }
+        if diagonal.re <= 0.0 || !diagonal.re.is_finite() {
+            bail!("LCMV Gram matrix is not positive definite");
+        }
+        let root = diagonal.re.sqrt();
+        factor[col * n + col] = Complex64::new(root, 0.0);
+        for row in col + 1..n {
+            let mut value = factor[row * n + col];
+            for k in 0..col {
+                value -= factor[row * n + k] * factor[col * n + k].conj();
+            }
+            factor[row * n + col] = value / root;
+        }
+    }
+    let mut forward = vec![Complex64::new(0.0, 0.0); n];
+    for row in 0..n {
+        let mut value = rhs[row];
+        for col in 0..row {
+            value -= factor[row * n + col] * forward[col];
+        }
+        forward[row] = value / factor[row * n + row].re;
+    }
+    let mut solution = vec![Complex64::new(0.0, 0.0); n];
+    for row in (0..n).rev() {
+        let mut value = forward[row];
+        for col in row + 1..n {
+            value -= factor[col * n + row].conj() * solution[col];
+        }
+        solution[row] = value / factor[row * n + row].re;
+    }
+    Ok(solution)
+}
+
+struct VolumePeak {
+    pressure_pa: f64,
+    mni_mm: [f64; 3],
+    along_mm: f64,
+    off_mm: f64,
+}
+
+/// Coarse beam volume: every 4 mm along the ray and on a ±12 mm cross, from the
+/// standoff to 8 mm past the focus. This is where a ray-only null can hide.
+fn volume_peak(
+    focus_mm: [f64; 3],
+    lr: &AxisLayout,
+    ap: &AxisLayout,
+    spec: &RayleighIntegralSpec,
+    weights: &[Complex64],
+) -> Result<VolumePeak> {
+    let toward = unit(sub(focus_mm, ARRAY_CENTER_MM));
+    let distance = distance_mm(ARRAY_CENTER_MM, focus_mm);
+    let seed = if toward[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let axis_a = unit(cross(toward, seed));
+    let axis_b = cross(toward, axis_a);
+    let mut points_mm = Vec::new();
+    let mut station = STANDOFF_MM;
+    while station <= distance + 8.0 {
+        let mut u = -12.0_f64;
+        while u <= 12.0 {
+            let mut v = -12.0_f64;
+            while v <= 12.0 {
+                points_mm.push(add_mm(
+                    add_mm(ARRAY_CENTER_MM, scale(toward, station)),
+                    add_mm(scale(axis_a, u), scale(axis_b, v)),
+                ));
+                v += 4.0;
+            }
+            u += 4.0;
+        }
+        station += 4.0;
+    }
+    let points_m: Vec<[f64; 3]> = points_mm.iter().copied().map(mm_to_m).collect();
+    let elements = weighted_apertures(lr, ap, weights)?;
+    let pressure =
+        rayleigh_pressure(&points_m, &elements, spec).map_err(|error| anyhow!("{error:?}"))?;
+    let mut best = 0.0_f64;
+    let mut best_mm = points_mm[0];
+    for (point, value) in points_mm.iter().zip(pressure) {
+        if value.norm() > best {
+            best = value.norm();
+            best_mm = *point;
+        }
+    }
+    let offset = sub(best_mm, ARRAY_CENTER_MM);
+    let along = dot(offset, toward);
+    let lateral = sub(offset, scale(toward, along));
+    Ok(VolumePeak {
+        pressure_pa: best,
+        mni_mm: best_mm,
+        along_mm: along,
+        off_mm: dot(lateral, lateral).sqrt(),
+    })
+}
+
+fn weighted_apertures(
+    lr: &AxisLayout,
+    ap: &AxisLayout,
+    weights: &[Complex64],
+) -> Result<Vec<PlanarAperture>> {
+    let centre = mm_to_m(ARRAY_CENTER_MM);
+    let mut elements = Vec::with_capacity(weights.len());
+    for (index, &weight) in weights.iter().enumerate() {
+        let n_ap = ap.centres_m.len();
+        elements.push(
+            PlanarAperture::oriented(
+                [
+                    centre[0] + lr.centres_m[index / n_ap],
+                    centre[1] + ap.centres_m[index % n_ap],
+                    centre[2],
+                ],
+                [0.0, 0.0, -1.0],
+                [0.0, 1.0, 0.0],
+                PlanarApertureShape::Rectangle {
+                    width_m: ap.element_m,
+                    height_m: lr.element_m,
+                },
+                weight,
+            )
+            .map_err(|error| anyhow!("{error:?}"))?,
+        );
+    }
+    Ok(elements)
+}
+
+fn cross(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
+    [
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    ]
 }
 
 fn write_record(
