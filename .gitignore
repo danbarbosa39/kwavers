@@ -69,6 +69,7 @@ pressure_sgc.nii.gz
 pressure_nac.nii.gz
 pressure_vep.nii.gz
 pressure_acc.nii.gz
+pressure_*.json
 # Core dumps (be specific to avoid excluding src files)
 /core
 /core.*

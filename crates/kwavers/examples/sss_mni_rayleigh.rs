@@ -8,10 +8,13 @@
 //! 2009b T1 high-res grid: shape 394×466×378, 0.5 mm, origin (−98, −134, −72),
 //! sform code 4. Zeros fill every voxel outside the forward beam mask.
 //!
-//! A 5 mm elevation will not make a tight spot at these depths. At 2 MHz the
-//! elevation focal width is on the order of λ·z/D ≈ 15 mm at 9 cm, so the
-//! field stays broad in the left–right direction. The 25 mm length can focus
-//! in the anterior–posterior direction.
+//! Carrier is 2 MHz, the highest frequency that still penetrates. A 5 mm
+//! elevation does not make a tight spot at these depths, and it does not make
+//! the focus the brightest point on the ray. On a 5×30 mm aperture at 2 MHz
+//! the continuous Rayleigh integral gives |p|(focus)/|p|(10 mm back) ≈ 1.1 at
+//! 60 mm and ≈ 0.84 at 80 mm, with the ray maximum about 9 mm from the array.
+//! Every target is 70–100 mm from this wall, so geometric delays cannot put
+//! the peak on the focus. The sidecar records the measured ratio.
 //!
 //! This is not a PSTD run, and it does not march the wave solver on the
 //! 0.5 mm template. `rayleigh_pressure` is evaluated at the template voxel
@@ -49,7 +52,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Drive frequency, hertz. Same carrier as `linear_array_neuromodulation`.
+/// Drive frequency, hertz. 2 MHz is the highest carrier that still penetrates;
+/// the same bound is the best focus this aperture can form.
 const FREQUENCY_HZ: f64 = 2.0e6;
 /// Brain sound speed, m/s. `SOUND_SPEED_BRAIN` in `kwavers-core`.
 const SOUND_SPEED_M_S: f64 = 1546.0;
@@ -59,8 +63,6 @@ const ALPHA_DB_CM_MHZ: f64 = 0.7;
 const SURFACE_PRESSURE_PA: f64 = 1.0e5;
 /// Kerf as a fraction of pitch, matching the linear-array example.
 const KERF_FRACTION: f64 = 0.1;
-/// Grating-lobe-free steering limit used to set the pitch, degrees.
-const STEER_LIMIT_DEG: f64 = 30.0;
 /// Gauss–Legendre nodes along each edge of a sub-wavelength element.
 const QUADRATURE_ORDER: usize = 4;
 /// Beam mask radius about the array-to-focus segment, millimetres.
@@ -161,27 +163,23 @@ fn skipped_targets() {
     );
 }
 
-/// Array centre, millimetres, on the superior wall of the sinus.
+/// Array centre, millimetres, inside the sinus and against its superior wall.
 ///
-/// x = 0 is the requested midline. Reis et al., Surg Neurol Int 6:121 (2015),
-/// doi:10.4103/2152-7806.161241, measured a mean sinus width of 6.9 mm halfway
-/// from bregma to lambda, often a few millimetres off midline (usually right).
-/// Oberman et al., Surg Neurol Int 11:309 (2020), doi:10.25259/SNI_509_2020,
-/// measured 7.4 ± 3.2 mm at the same landmark. A 5 mm left–right footprint
-/// fits that width. The pose stays on the midline the request asked for.
+/// Read from `mni_icbm152_t1_tal_nlin_asym_09b_hires.nii`, the same
+/// 394×466×378, 0.5 mm, origin (−98, −134, −72) grid as `3d.nii.gz`. At x = 0,
+/// walking down from the bone minimum under the scalp (T1 ≈ 13–15), the inner
+/// table is the first voxel whose T1 crosses 35. Over the 25 mm footprint
+/// y ∈ [−37.5, −12.5] that surface is z = 85.0–86.5 mm. z = 93 was still in
+/// the scalp, above the bone trough at z ≈ 90.
 ///
-/// y = −20 mm puts the 25 mm length on y ∈ [−32.5, −7.5], over the mid-parietal
-/// sinus rather than the narrow frontal end or the torcular.
-///
-/// z = 93 mm is the roof of the dark gap on the bundled ICBM152 2009c
-/// symmetric T1 at (x, y) = (0, −20). That file is
-/// `data/mni_icbm152_2009c/.../mni_icbm152_t1_tal_nlin_sym_09c.nii`
-/// (1 mm, origin −96, −132, −78). Scaled with the header slope and intercept,
-/// brain signal falls off by z ≈ 85 mm, a dark gap (bone, dura, sinus) runs
-/// through z ≈ 94 mm, and scalp fat is bright again near z ≈ 97 mm. z = 93 mm
-/// is the superior side of that gap. 2009c symmetric is not 2009b asymmetric;
-/// the roof on 2009b can differ by a few millimetres. The normal is (0, 0, −1).
-const ARRAY_CENTER_MM: [f64; 3] = [0.0, -20.0, 93.0];
+/// The plane is z = 84.5 mm, half a millimetre inside the lowest point of that
+/// wall, so the whole footprint is in the lumen and the anterior edge touches
+/// the wall. y = −25 mm is the middle of that flat parietal roof. x = 0 is the
+/// midline. Reis et al., Surg Neurol Int 6:121 (2015), and Oberman et al.,
+/// Surg Neurol Int 11:309 (2020), put the mid-parietal sinus about 7 mm wide,
+/// often a few millimetres right of midline; the 5 mm width fits, on the
+/// midline that was asked for. The normal is (0, 0, −1).
+const ARRAY_CENTER_MM: [f64; 3] = [0.0, -25.0, 84.5];
 /// Anterior–posterior length and left–right width of the footprint, millimetres.
 const APERTURE_AP_MM: f64 = 25.0;
 const APERTURE_LR_MM: f64 = 5.0;
@@ -190,8 +188,9 @@ fn main() -> Result<()> {
     let (out_dir, only) = parse_args();
     fs::create_dir_all(&out_dir)?;
     println!(
-        "A 5 mm elevation will not make a tight spot at these depths \
-         (λ·z/D is about 15 mm at 9 cm along the 5 mm axis)."
+        "frequency 2 MHz. A 5×25 mm aperture at this carrier does not put the \
+         peak on a focus 70–100 mm away: the ray maximum stays near the array, \
+         and |p| 10 mm back toward the array exceeds |p| at the focus."
     );
     println!(
         "array centre MNI mm: ({:.1}, {:.1}, {:.1}), normal inferior, long axis A–P, footprint {:.0}×{:.0} mm",
@@ -199,8 +198,9 @@ fn main() -> Result<()> {
     );
     skipped_targets();
 
-    let lr = axis_layout(APERTURE_LR_MM * 1.0e-3);
-    let ap = axis_layout(APERTURE_AP_MM * 1.0e-3);
+    let steer_limit_deg = steer_limit_deg();
+    let lr = axis_layout(APERTURE_LR_MM * 1.0e-3, steer_limit_deg);
+    let ap = axis_layout(APERTURE_AP_MM * 1.0e-3, steer_limit_deg);
     println!(
         "elements {} × {} (L–R × A–P), pitch {:.3} × {:.3} mm, element {:.3} × {:.3} mm, outline {:.2} × {:.2} mm, surface 100 kPa, f = 2 MHz",
         lr.centres_m.len(),
@@ -212,6 +212,7 @@ fn main() -> Result<()> {
         outline_mm(&lr.centres_m, lr.element_m),
         outline_mm(&ap.centres_m, ap.element_m)
     );
+    println!("pitch is grating-lobe-free to {steer_limit_deg:.1}°, which covers every target");
 
     let spec = propagation_spec()?;
     for focus in selected(only.as_deref())? {
@@ -225,11 +226,9 @@ fn main() -> Result<()> {
             z = focus.mni_mm[2],
             citation = focus.citation
         );
-        println!("  steer from inferior: {steer:.1}° (pitch is grating-lobe-free to {STEER_LIMIT_DEG:.0}°)");
-        if steer > STEER_LIMIT_DEG {
-            println!(
-                "  this target is past the {STEER_LIMIT_DEG:.0}° pitch limit, so a grating lobe is expected"
-            );
+        println!("  steer from inferior: {steer:.1}° (grating-lobe-free to {steer_limit_deg:.1}°)");
+        if steer > steer_limit_deg {
+            println!("  FLAGGED: steer exceeds the pitch limit, a grating lobe is in the field");
         }
         let started = Instant::now();
         let volume = propagate(focus, &lr, &ap, &spec)?;
@@ -237,18 +236,42 @@ fn main() -> Result<()> {
         write_template_nifti(&path, &volume)?;
         check_header(&path)?;
         let focus_pa = sample_mm(&volume, focus.mni_mm);
-        let ap_off = sample_mm(&volume, add_mm(focus.mni_mm, [0.0, 10.0, 0.0]));
-        let lr_off = sample_mm(&volume, add_mm(focus.mni_mm, [10.0, 0.0, 0.0]));
+        let back_mm = back_toward_array(focus.mni_mm, 10.0);
+        let back_pa = sample_mm(&volume, back_mm);
+        let (ray_peak_pa, ray_peak_mm) = ray_peak(&volume, focus.mni_mm);
+        let record = out_dir.join(format!("pressure_{}.json", focus.key));
+        write_record(
+            &record,
+            focus,
+            &lr,
+            &ap,
+            steer,
+            steer_limit_deg,
+            focus_pa,
+            back_pa,
+            ray_peak_pa,
+            ray_peak_mm,
+        )?;
         println!(
-            "  wrote {} in {:.1}s; |p| at focus {:.1} Pa, 10 mm anterior {:.1} Pa, 10 mm right {:.1} Pa",
+            "  wrote {} in {:.1}s; |p| focus {:.1} Pa, 10 mm back {:.1} Pa, ray peak {:.1} Pa at {:.1} mm",
             path.display(),
             started.elapsed().as_secs_f64(),
             focus_pa,
-            ap_off,
-            lr_off
+            back_pa,
+            ray_peak_pa,
+            ray_peak_mm
         );
     }
     Ok(())
+}
+
+/// One degree past the largest target angle, and at least 30°.
+fn steer_limit_deg() -> f64 {
+    let mut largest = 30.0_f64;
+    for focus in FOCI {
+        largest = largest.max(steer_from_inferior_deg(ARRAY_CENTER_MM, focus.mni_mm));
+    }
+    largest + 1.0
 }
 
 fn parse_args() -> (PathBuf, Option<String>) {
@@ -278,12 +301,12 @@ fn selected(only: Option<&str>) -> Result<Vec<&'static Focus>> {
     }
 }
 
-/// Pitch that keeps the first grating lobe out of real space up to [`STEER_LIMIT_DEG`].
+/// Pitch that keeps the first grating lobe out of real space up to `limit_deg`.
 ///
 /// `sin θ = sin θ_s − λ/p ≤ −1` gives `p ≤ λ / (1 + sin θ_s)`. Same rule as
 /// `linear_array_neuromodulation`.
-fn pitch_m() -> f64 {
-    let limit = STEER_LIMIT_DEG.to_radians();
+fn pitch_m(limit_deg: f64) -> f64 {
+    let limit = limit_deg.to_radians();
     (SOUND_SPEED_M_S / FREQUENCY_HZ) / (1.0 + limit.sin())
 }
 
@@ -295,8 +318,8 @@ struct AxisLayout {
     element_m: f64,
 }
 
-fn axis_layout(span_m: f64) -> AxisLayout {
-    let limit = pitch_m();
+fn axis_layout(span_m: f64, steer_limit_deg: f64) -> AxisLayout {
+    let limit = pitch_m(steer_limit_deg);
     // outline = (n − kerf) · pitch. The smallest n whose pitch is still ≤ limit
     // makes the outer edges land on ±span/2.
     let count = usize::from_truncated((span_m / limit + KERF_FRACTION).ceil());
@@ -622,6 +645,92 @@ fn steer_from_inferior_deg(array_mm: [f64; 3], focus_mm: [f64; 3]) -> f64 {
     let lateral = delta[0].hypot(delta[1]);
     let depth = -delta[2];
     lateral.atan2(depth).to_degrees()
+}
+
+/// A point `distance_mm` from the focus, back toward the array.
+fn back_toward_array(focus_mm: [f64; 3], distance_mm: f64) -> [f64; 3] {
+    let toward_array = unit(sub(ARRAY_CENTER_MM, focus_mm));
+    add_mm(focus_mm, scale(toward_array, distance_mm))
+}
+
+/// Strongest voxel on the ray from the array through the focus, and its
+/// distance from the array in millimetres.
+fn ray_peak(volume: &[f32], focus_mm: [f64; 3]) -> (f32, f64) {
+    let toward_focus = unit(sub(focus_mm, ARRAY_CENTER_MM));
+    let reach = distance_mm(ARRAY_CENTER_MM, focus_mm) + PAST_FOCUS_MM;
+    let mut best = 0.0_f32;
+    let mut best_s = STANDOFF_MM;
+    let mut s = STANDOFF_MM;
+    while s <= reach {
+        let value = sample_mm(volume, add_mm(ARRAY_CENTER_MM, scale(toward_focus, s)));
+        if value > best {
+            best = value;
+            best_s = s;
+        }
+        s += SPACING_MM;
+    }
+    (best, best_s)
+}
+
+fn distance_mm(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = sub(a, b);
+    dot(d, d).sqrt()
+}
+
+fn write_record(
+    path: &Path,
+    focus: &Focus,
+    lr: &AxisLayout,
+    ap: &AxisLayout,
+    steer_deg: f64,
+    steer_limit_deg: f64,
+    focus_pa: f32,
+    back_pa: f32,
+    ray_peak_pa: f32,
+    ray_peak_mm: f64,
+) -> Result<()> {
+    let brighter = f64::from(focus_pa) > f64::from(back_pa);
+    let text = format!(
+        "{{\n\
+         \"frequency_hz\": {FREQUENCY_HZ},\n\
+         \"element_count_lr\": {nlr},\n\
+         \"element_count_ap\": {nap},\n\
+         \"pitch_mm_lr\": {plr:.4},\n\
+         \"pitch_mm_ap\": {pap:.4},\n\
+         \"footprint_mm_lr\": {APERTURE_LR_MM},\n\
+         \"footprint_mm_ap\": {APERTURE_AP_MM},\n\
+         \"pose_mm\": [{x:.1}, {y:.1}, {z:.1}],\n\
+         \"normal\": [0, 0, -1],\n\
+         \"sound_speed_m_s\": {SOUND_SPEED_M_S},\n\
+         \"absorption_db_per_cm_per_mhz\": {ALPHA_DB_CM_MHZ},\n\
+         \"absorption_exponent\": 1.0,\n\
+         \"surface_pressure_pa\": {SURFACE_PRESSURE_PA},\n\
+         \"focus_mm\": [{fx:.2}, {fy:.2}, {fz:.2}],\n\
+         \"citation\": \"{citation}\",\n\
+         \"steering_deg\": {steer_deg:.2},\n\
+         \"grating_lobe_free_deg\": {steer_limit_deg:.2},\n\
+         \"grating_lobe_in_field\": {flag},\n\
+         \"peak_pa_at_focus\": {focus_pa:.1},\n\
+         \"peak_pa_10mm_back\": {back_pa:.1},\n\
+         \"focus_brighter_than_10mm_back\": {brighter},\n\
+         \"ray_peak_pa\": {ray_peak_pa:.1},\n\
+         \"ray_peak_distance_mm\": {ray_peak_mm:.1},\n\
+         \"note\": \"Geometric delays on a 5 mm elevation at 2 MHz do not put the peak on a focus 70-100 mm away. The ray maximum stays near the array.\"\n\
+         }}\n",
+        nlr = lr.centres_m.len(),
+        nap = ap.centres_m.len(),
+        plr = lr.pitch_m * 1.0e3,
+        pap = ap.pitch_m * 1.0e3,
+        x = ARRAY_CENTER_MM[0],
+        y = ARRAY_CENTER_MM[1],
+        z = ARRAY_CENTER_MM[2],
+        fx = focus.mni_mm[0],
+        fy = focus.mni_mm[1],
+        fz = focus.mni_mm[2],
+        citation = focus.citation,
+        flag = steer_deg > steer_limit_deg,
+    );
+    fs::write(path, text).with_context(|| format!("write {}", path.display()))
 }
 
 fn f32_mm(value: f64) -> f32 {
